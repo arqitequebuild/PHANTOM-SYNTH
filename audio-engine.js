@@ -3,7 +3,6 @@
  * Dark-Trap & Sub-Bass Web Audio Engine (Clean File Bus + Tamed Synth Chain)
  */
 
-// Scale frequency tables (root E2 = 82.41 Hz)
 const SCALE_FREQUENCIES = {
   phrygianDominant: [82.41, 87.31, 103.83, 110.00, 123.47, 130.81, 146.83, 164.81],
   minorPentatonic:  [82.41, 98.00, 110.00, 123.47, 146.83, 164.81, 196.00, 220.00],
@@ -11,125 +10,48 @@ const SCALE_FREQUENCIES = {
 
 export class AudioEngine {
   constructor() {
-    /** @type {AudioContext|null} */
     this._ctx = null;
-
-    /** @type {boolean} */
     this._initialized = false;
 
-    // File loader state (Requirement 8)
-    /** @type {AudioBuffer|null} */
     this._fileBuffer = null;
-
-    /** @type {AudioBufferSourceNode|null} */
     this._fileSource = null;
-
-    /** @type {number} position in seconds for resume after pause */
     this._filePauseOffset = 0;
-
-    /** @type {number} ctx.currentTime when playback started */
     this._fileStartTime = 0;
-
-    /** @type {boolean} */
     this._filePlaying = false;
-
-    /** @type {((message: string) => void)|null} */
     this._fileErrorCallback = null;
 
-    // Clean playback bus for loaded audio files (bypasses 800 Hz filter & heavy waveshaper)
-    /** @type {GainNode|null} */
     this._cleanFileGain = null;
-
-    // Signal chain nodes (sequencer & drone synth bus)
-    /** @type {GainNode|null} */
     this._voiceMixGain = null;
-
-    /** @type {BiquadFilterNode|null} */
     this._lowpassFilter = null;
-
-    /** @type {WaveShaperNode|null} */
     this._waveshaper = null;
-
-    /** @type {DelayNode|null} */
     this._delayNode = null;
-
-    /** @type {GainNode|null} */
     this._delayWetGain = null;
-
-    /** @type {GainNode|null} */
     this._delayDryGain = null;
-
-    /** @type {AnalyserNode|null} */
     this._analyser = null;
 
-    /** @type {Array<(magnitude: number) => void>} */
     this._transientCallbacks = [];
-
-    // Transient detection state (Requirements 11.1, 11.2, 11.3)
-    /** @type {Float32Array} 30-frame circular buffer of bass energy values */
     this._transientWindow = new Float32Array(30);
-
-    /** @type {number} write pointer into the circular buffer */
     this._transientWindowHead = 0;
-
-    /** @type {number} threshold multiplier for transient detection (default 1.4×) */
     this._transientThreshold = 1.4;
-
-    /** @type {number} frame counter at which the last transient was emitted (prevents double-fire) */
     this._lastTransientFrame = -1;
-
-    /** @type {number} incremented on every _detectTransients() call */
     this._frameCount = 0;
 
-    // BPM and sequencer defaults
-    /** @type {number} */
     this._bpm = 120;
+    this._stepInterval = 60 / 120 / 2;
 
-    /** @type {number} */
-    this._stepInterval = 60 / 120 / 2; // 0.25 s
-
-    // Scale defaults — Phrygian Dominant
-    /** @type {string} */
     this._scale = 'phrygianDominant';
-
-    /** @type {number[]} */
     this._scaleFrequencies = [...SCALE_FREQUENCIES.phrygianDominant];
 
-    // Sequencer state
-    /** @type {boolean[]} 8 step active states */
     this._steps = new Array(8).fill(false);
-
-    /** @type {number} currently playing step index (0–7) */
     this._currentStep = 0;
-
-    /** @type {boolean} */
     this._running = false;
-
-    /** @type {number} AudioContext time of the next step */
     this._nextStepTime = 0;
-
-    /** @type {ReturnType<typeof setTimeout>|null} */
     this._schedulerTimerId = null;
-
-    /** @type {Array<(currentStep: number) => void>} */
     this._stepCallbacks = [];
 
-    // Drone / pad voices — two independently controllable sustained voices
-    /**
-     * @type {Array<{oscillator: OscillatorNode, gainNode: GainNode}|null>}
-     */
     this._droneVoices = [null, null];
   }
 
-  // ---------------------------------------------------------------------------
-  // Lifecycle
-  // ---------------------------------------------------------------------------
-
-  /**
-   * Creates and resumes the AudioContext, then builds the signal chain.
-   * Safe to call multiple times — subsequent calls are no-ops.
-   * @returns {Promise<void>}
-   */
   async init() {
     if (typeof AudioContext === 'undefined') {
       this._showErrorBanner('Web Audio API is not supported in this browser.');
@@ -137,6 +59,9 @@ export class AudioEngine {
     }
 
     if (this._initialized) {
+      if (this._ctx && this._ctx.state === 'suspended') {
+        await this._ctx.resume();
+      }
       return;
     }
 
@@ -149,52 +74,36 @@ export class AudioEngine {
     }
   }
 
-  // ---------------------------------------------------------------------------
-  // Signal chain construction
-  // ---------------------------------------------------------------------------
-
-  /**
-   * Builds the synth chain and a clean file playback bus feeding the shared
-   * AnalyserNode and destination.
-   */
   _buildSignalChain() {
     const ctx = this._ctx;
 
-    // AnalyserNode — fftSize 2048 (shared by visualizer, transient detector, and output)
     this._analyser = ctx.createAnalyser();
     this._analyser.fftSize = 2048;
 
-    // Clean bus for loaded audio files — unfiltered & un-distorted passthrough
     this._cleanFileGain = ctx.createGain();
     this._cleanFileGain.gain.value = 0.85;
     this._cleanFileGain.connect(this._analyser);
 
-    // Voice mix GainNode — sequencer and drone oscillators connect here
     this._voiceMixGain = ctx.createGain();
     this._voiceMixGain.gain.value = 0.85;
 
-    // BiquadFilterNode — lowpass at 2400 Hz for synth voices
     this._lowpassFilter = ctx.createBiquadFilter();
     this._lowpassFilter.type = 'lowpass';
     this._lowpassFilter.frequency.value = 2400;
 
-    // WaveShaperNode — gentle warmth curve instead of harsh clipping
     this._waveshaper = ctx.createWaveShaper();
     this._waveshaper.curve = this._makeTanhCurve(256, 3);
     this._waveshaper.oversample = '2x';
 
-    // DelayNode — 0.25 s
     this._delayNode = ctx.createDelay(1.0);
     this._delayNode.delayTime.value = 0.25;
 
-    // Wet/dry GainNodes routing into AnalyserNode
     this._delayWetGain = ctx.createGain();
     this._delayWetGain.gain.value = 0.2;
 
     this._delayDryGain = ctx.createGain();
     this._delayDryGain.gain.value = 0.8;
 
-    // Wire synth chain: voiceMixGain → lowpassFilter → waveshaper → dry/wet → analyser
     this._voiceMixGain.connect(this._lowpassFilter);
     this._lowpassFilter.connect(this._waveshaper);
 
@@ -205,61 +114,31 @@ export class AudioEngine {
     this._delayNode.connect(this._delayWetGain);
     this._delayWetGain.connect(this._analyser);
 
-    // Wire: analyser → destination
     this._analyser.connect(ctx.destination);
   }
 
-  /**
-   * Generates a soft tanh saturation curve.
-   * @param {number} samples - Number of curve samples (must be even)
-   * @param {number} [drive=3] - Saturation amount; lower values stay clean
-   * @returns {Float32Array}
-   */
   _makeTanhCurve(samples, drive = 3) {
     const curve = new Float32Array(samples);
     const norm = Math.tanh(drive);
     for (let i = 0; i < samples; i++) {
-      const x = (i * 2) / samples - 1; // map [0, samples) → [-1, 1)
+      const x = (i * 2) / samples - 1;
       curve[i] = Math.tanh(drive * x) / norm;
     }
     return curve;
   }
 
-  // ---------------------------------------------------------------------------
-  // Shared interfaces for CanvasStage
-  // ---------------------------------------------------------------------------
-
-  /**
-   * Returns the AnalyserNode for use by CanvasStage.
-   * Returns null before init() is called.
-   * @returns {AnalyserNode|null}
-   */
   getAnalyserNode() {
     return this._analyser;
   }
 
-  /**
-   * Registers a callback to be invoked when a bass transient is detected.
-   * @param {(magnitude: number) => void} callback
-   */
   onTransient(callback) {
     this._transientCallbacks.push(callback);
   }
 
-  // ---------------------------------------------------------------------------
-  // Drone / pad voices
-  // ---------------------------------------------------------------------------
-
-  // Fixed frequencies for each drone voice
   static get DRONE_FREQUENCIES() {
-    return [82.41, 123.47]; // voice 0 = E2, voice 1 = B2
+    return [82.41, 123.47];
   }
 
-  /**
-   * Starts a sustained drone voice with an ADSR attack envelope.
-   * Attack is 40 ms (≤ 50 ms).
-   * @param {number} voiceIndex - 0 or 1
-   */
   triggerDroneStart(voiceIndex) {
     if (!this._initialized) return;
     if (voiceIndex !== 0 && voiceIndex !== 1) return;
@@ -284,10 +163,6 @@ export class AudioEngine {
     this._droneVoices[voiceIndex] = { oscillator, gainNode };
   }
 
-  /**
-   * Stops a drone voice with a 600 ms release envelope.
-   * @param {number} voiceIndex - 0 or 1
-   */
   triggerDroneStop(voiceIndex) {
     if (voiceIndex !== 0 && voiceIndex !== 1) return;
     const voice = this._droneVoices[voiceIndex];
@@ -305,53 +180,25 @@ export class AudioEngine {
     this._droneVoices[voiceIndex] = null;
   }
 
-  // ---------------------------------------------------------------------------
-  // BPM control and scale selector
-  // ---------------------------------------------------------------------------
-
-  /**
-   * Sets the playback tempo, clamped to [70, 150].
-   * @param {number} bpm
-   */
   setBPM(bpm) {
     this._bpm = Math.max(70, Math.min(150, bpm));
     this._stepInterval = 60 / this._bpm / 2;
   }
 
-  /**
-   * Selects the musical scale used by the sequencer.
-   * @param {'phrygianDominant'|'minorPentatonic'} scaleName
-   */
   setScale(scaleName) {
     this._scale = scaleName;
     this._scaleFrequencies = [...SCALE_FREQUENCIES[scaleName]];
   }
 
-  // ---------------------------------------------------------------------------
-  // Sequencer — public controls
-  // ---------------------------------------------------------------------------
-
-  /**
-   * Flips the active state of a sequencer step.
-   * @param {number} index - Step index 0–7
-   */
   toggleStep(index) {
     if (index < 0 || index > 7) return;
     this._steps[index] = !this._steps[index];
   }
 
-  /**
-   * Registers a callback that is invoked on every scheduled step with the
-   * current step index. Pass -1 when the sequencer stops to clear highlights.
-   * @param {(currentStep: number) => void} callback
-   */
   onStepChange(callback) {
     this._stepCallbacks.push(callback);
   }
 
-  /**
-   * Starts the sequencer from step 0. No-op if already running or not init'd.
-   */
   startSequencer() {
     if (this._running || !this._initialized) return;
     this._running = true;
@@ -360,9 +207,6 @@ export class AudioEngine {
     this._scheduleAhead();
   }
 
-  /**
-   * Stops the sequencer, clears the scheduler timer, and resets the current step.
-   */
   stopSequencer() {
     this._running = false;
     if (this._schedulerTimerId !== null) {
@@ -375,15 +219,8 @@ export class AudioEngine {
     }
   }
 
-  // ---------------------------------------------------------------------------
-  // Sequencer — internal scheduler
-  // ---------------------------------------------------------------------------
-
-  /**
-   * Look-ahead scheduling loop. Runs every 25 ms via setTimeout.
-   */
   _scheduleAhead() {
-    const lookAhead = 0.1; // seconds
+    const lookAhead = 0.1;
     while (this._nextStepTime < this._ctx.currentTime + lookAhead) {
       this._scheduleStep(this._currentStep, this._nextStepTime);
 
@@ -401,11 +238,6 @@ export class AudioEngine {
     }
   }
 
-  /**
-   * Schedules a single oscillator note for a given step at the given time.
-   * @param {number} stepIndex - 0–7
-   * @param {number} time - AudioContext start time in seconds
-   */
   _scheduleStep(stepIndex, time) {
     if (!this._steps[stepIndex]) return;
 
@@ -427,33 +259,38 @@ export class AudioEngine {
     oscillator.stop(time + this._stepInterval);
   }
 
-  // ---------------------------------------------------------------------------
-  // File loader (Requirements 8.1–8.5)
-  // ---------------------------------------------------------------------------
-
-  /**
-   * Registers a callback for inline MIME-type error display.
-   * @param {(message: string) => void} callback
-   */
   setFileErrorCallback(callback) {
     this._fileErrorCallback = callback;
   }
 
-  /**
-   * Validates, reads, and decodes a local audio file (audio/mpeg and audio/wav).
-   * @param {File} file
-   * @returns {Promise<void>}
-   */
-  async loadAudioFile(file) {
-    const accepted = ['audio/mpeg', 'audio/wav'];
-    if (!accepted.includes(file.type)) {
-      if (this._fileErrorCallback) {
-        this._fileErrorCallback(`Unsupported file type: ${file.type || 'unknown'}`);
-      }
-      return;
+  async loadAudioArrayBuffer(arrayBuffer) {
+    if (!this._initialized) {
+      await this.init();
     }
 
     this.stopFile();
+
+    const bufferCopy = arrayBuffer.slice(0);
+    try {
+      this._fileBuffer = await this._ctx.decodeAudioData(bufferCopy);
+    } catch (err) {
+      throw new Error(`Could not decode audio file: ${err.message}`);
+    }
+
+    this._filePauseOffset = 0;
+  }
+
+  async loadAudioFile(file) {
+    const accepted = ['audio/mpeg', 'audio/wav'];
+    const nameLower = (file.name || '').toLowerCase();
+    const validType = accepted.includes(file.type) || nameLower.endsWith('.mp3') || nameLower.endsWith('.wav');
+
+    if (!validType) {
+      if (this._fileErrorCallback) {
+        this._fileErrorCallback(`Unsupported file type: ${file.type || 'unknown'}`);
+      }
+      return null;
+    }
 
     let arrayBuffer;
     if (typeof file.arrayBuffer === 'function') {
@@ -467,26 +304,20 @@ export class AudioEngine {
       });
     }
 
-    try {
-      this._fileBuffer = await this._ctx.decodeAudioData(arrayBuffer);
-    } catch (err) {
-      throw new Error(`Could not decode audio file: ${err.message}`);
-    }
+    await this.loadAudioArrayBuffer(arrayBuffer);
 
-    this._filePauseOffset = 0;
+    return {
+      name: file.name || 'Untitled Track',
+      type: file.type || (nameLower.endsWith('.wav') ? 'audio/wav' : 'audio/mpeg'),
+      buffer: arrayBuffer,
+    };
   }
 
-  /**
-   * Begins playback of the loaded audio file through the clean bus so the
-   * AnalyserNode and speakers receive clean audio without synth filtering/drive.
-   */
   playFile() {
     if (!this._fileBuffer || this._filePlaying) return;
 
     const source = this._ctx.createBufferSource();
     source.buffer = this._fileBuffer;
-
-    // Route through clean bus → analyser → destination
     source.connect(this._cleanFileGain);
 
     source.start(0, this._filePauseOffset);
@@ -503,9 +334,6 @@ export class AudioEngine {
     };
   }
 
-  /**
-   * Pauses playback of the loaded file, storing the current position.
-   */
   pauseFile() {
     if (!this._filePlaying) return;
 
@@ -517,37 +345,22 @@ export class AudioEngine {
 
     try {
       this._fileSource.stop();
-    } catch (_) {
-      // Ignore already stopped source
-    }
+    } catch (_) {}
     this._fileSource = null;
     this._filePlaying = false;
   }
 
-  /**
-   * Stops playback of the loaded file and resets the playback position.
-   */
   stopFile() {
     if (this._fileSource) {
       try {
         this._fileSource.stop();
-      } catch (_) {
-        // Ignore already stopped source
-      }
+      } catch (_) {}
       this._fileSource = null;
     }
     this._filePauseOffset = 0;
     this._filePlaying = false;
   }
 
-  // ---------------------------------------------------------------------------
-  // Transient detection (Requirements 11.1, 11.2, 11.3)
-  // ---------------------------------------------------------------------------
-
-  /**
-   * Samples low-frequency energy (20–200 Hz) from AnalyserNode and emits
-   * transient events when current energy exceeds rollingAverage × threshold.
-   */
   _detectTransients() {
     if (!this._analyser) return;
 
@@ -588,14 +401,6 @@ export class AudioEngine {
     }
   }
 
-  // ---------------------------------------------------------------------------
-  // Error presentation
-  // ---------------------------------------------------------------------------
-
-  /**
-   * Creates or reveals the `.error-banner` element in the DOM with the given message.
-   * @param {string} message
-   */
   _showErrorBanner(message) {
     let banner = document.querySelector('.error-banner');
     if (!banner) {
