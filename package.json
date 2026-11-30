@@ -1,0 +1,14 @@
+{
+  "name": "phantom-synth",
+  "version": "0.1.0",
+  "description": "PHANTOM-SYNTH — Kiroween 2026 dark-trap studio. Zero-dependency single-page app.",
+  "type": "module",
+  "scripts": {
+    "test": "vitest run",
+    "test:watch": "vitest"
+  },
+  "devDependencies": {
+    "fast-check": "^3.22.0",
+    "vitest": "^2.1.0"
+  }
+}

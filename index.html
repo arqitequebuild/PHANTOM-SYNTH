@@ -1,0 +1,211 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+  <meta charset="UTF-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1.0" />
+  <title>PHANTOM-SYNTH | Kiroween 2026</title>
+  <link rel="stylesheet" href="./styles.css" />
+</head>
+<body>
+
+  <!-- "Click to enable audio" overlay — hidden after first user gesture (Requirement 3.2) -->
+  <div id="audio-overlay">
+    <div class="gold-pulse"></div>
+    <p>Click anywhere to enable audio</p>
+  </div>
+
+  <!-- Toast container — appended here so app.js finds it via getElementById (Requirement 18.4) -->
+  <div id="toast-container"></div>
+
+  <div id="app">
+
+    <!-- ================================================================
+         Header
+         ================================================================ -->
+    <header id="app-header">
+      <h1>PHANTOM-SYNTH</h1>
+      <span>Kiroween 2026</span>
+    </header>
+
+    <!-- ================================================================
+         Left column — audio controls
+         ================================================================ -->
+    <div id="controls-column">
+
+      <!-- Error banner (AudioContext not supported — Requirement 3.2) -->
+      <div class="error-banner" id="error-banner"></div>
+
+      <!-- ----------------------------------------------------------------
+           Sequencer panel (Requirements 4.1, 4.5)
+           ---------------------------------------------------------------- -->
+      <section class="panel" id="sequencer-panel">
+        <h2 class="panel-title">Sequencer</h2>
+
+        <!-- 8 step buttons (Requirement 4.1) -->
+        <div class="sequencer-controls">
+          <div class="step-row" id="step-buttons">
+            <button class="step-btn" data-step="0">1</button>
+            <button class="step-btn" data-step="1">2</button>
+            <button class="step-btn" data-step="2">3</button>
+            <button class="step-btn" data-step="3">4</button>
+            <button class="step-btn" data-step="4">5</button>
+            <button class="step-btn" data-step="5">6</button>
+            <button class="step-btn" data-step="6">7</button>
+            <button class="step-btn" data-step="7">8</button>
+          </div>
+
+          <!-- Play / Stop toggle (Requirement 4.5) -->
+          <button id="play-stop-btn" class="btn primary">Play</button>
+        </div>
+
+        <!-- BPM control (Requirements 5.1, 5.2, 5.3) -->
+        <div class="bpm-row">
+          <label for="bpm-slider">BPM: <span id="bpm-display">120</span></label>
+          <input
+            type="range"
+            id="bpm-slider"
+            min="70"
+            max="150"
+            value="120"
+            aria-label="BPM"
+          />
+        </div>
+
+        <!-- Scale selector (Requirements 6.1, 6.2, 6.3) -->
+        <div id="scale-panel">
+          <label for="scale-selector">Scale:</label>
+          <select id="scale-selector" aria-label="Musical scale">
+            <option value="phrygianDominant">Phrygian Dominant</option>
+            <option value="minorPentatonic">Minor Pentatonic</option>
+          </select>
+        </div>
+      </section>
+
+      <!-- ----------------------------------------------------------------
+           Drone pads (Requirements 7.1, 7.2)
+           ---------------------------------------------------------------- -->
+      <section class="panel">
+        <h2 class="panel-title">Drone Pads</h2>
+        <div class="drone-row">
+          <button id="drone-btn-0" class="btn drone-btn">Drone E2</button>
+          <button id="drone-btn-1" class="btn drone-btn">Drone B2</button>
+        </div>
+      </section>
+
+      <!-- ----------------------------------------------------------------
+           Visualizer (Requirements 9, 10)
+           ---------------------------------------------------------------- -->
+      <section class="panel">
+        <h2 class="panel-title">Visualizer</h2>
+        <div id="fft-canvas-container">
+          <!-- FFT frequency bar chart (Requirement 9) -->
+          <canvas id="fft-canvas" width="400" height="150"></canvas>
+        </div>
+        <!-- Radial oscilloscope (Requirement 10) -->
+        <canvas id="osc-canvas" width="200" height="200"></canvas>
+      </section>
+
+      <!-- ----------------------------------------------------------------
+           File loader (Requirements 8.1–8.5)
+           ---------------------------------------------------------------- -->
+      <section class="panel" id="file-panel">
+        <h2 class="panel-title">Load Audio File</h2>
+        <input
+          type="file"
+          id="file-input"
+          accept=".mp3,.wav,audio/mpeg,audio/wav"
+          aria-label="Load audio file"
+        />
+        <!-- Inline error for unsupported file types (Requirement 8.4) -->
+        <div id="file-error" class="file-error"></div>
+        <!-- Playback controls — hidden until a file is loaded (Requirement 8.3) -->
+        <div id="file-playback-controls" class="file-controls hidden">
+          <button id="file-play-btn"  class="btn">Play</button>
+          <button id="file-pause-btn" class="btn">Pause</button>
+          <button id="file-stop-btn"  class="btn">Stop</button>
+        </div>
+      </section>
+
+    </div><!-- /#controls-column -->
+
+    <!-- ================================================================
+         Right column — reel preview + lyric editor + export
+         ================================================================ -->
+    <div id="reel-column">
+
+      <!-- ----------------------------------------------------------------
+           9:16 Reel preview (Requirement 12)
+           ---------------------------------------------------------------- -->
+      <section class="panel">
+        <h2 class="panel-title">Reel Preview (9:16)</h2>
+        <div id="reel-container">
+          <!-- Logical resolution set to 1080×1920 by canvas-stage.js init -->
+          <canvas id="reel-canvas"></canvas>
+        </div>
+      </section>
+
+      <!-- ----------------------------------------------------------------
+           Lyric / manifesto editor (Requirements 13.1, 13.2, 13.3, 13.4)
+           ---------------------------------------------------------------- -->
+      <section class="panel" id="lyric-panel">
+        <h2 class="panel-title">Lyric / Manifesto</h2>
+        <textarea
+          id="lyric-input"
+          maxlength="500"
+          rows="6"
+          placeholder="Enter your cryptic manifesto..."
+          aria-label="Lyric or manifesto text"
+        ></textarea>
+
+        <!-- Typography layout presets (Requirement 13.3) -->
+        <div id="preset-controls" class="preset-group">
+          <label class="preset-label">
+            <input type="radio" name="preset" value="centredStack" checked />
+            Centred Stack
+          </label>
+          <label class="preset-label">
+            <input type="radio" name="preset" value="leftManifest" />
+            Left Manifest
+          </label>
+          <label class="preset-label">
+            <input type="radio" name="preset" value="fullBleed" />
+            Full Bleed
+          </label>
+        </div>
+      </section>
+
+      <!-- ----------------------------------------------------------------
+           Export controls (Requirements 15, 16)
+           ---------------------------------------------------------------- -->
+      <section class="panel" id="export-panel">
+        <h2 class="panel-title">Export</h2>
+
+        <!-- PNG export (Requirements 15.1, 15.2) -->
+        <div class="export-row">
+          <button id="png-export-btn" class="btn primary">Export PNG</button>
+        </div>
+
+        <!-- WebM export (Requirements 16.1–16.6) -->
+        <div class="export-row">
+          <select id="webm-duration" class="duration-select" aria-label="WebM export duration">
+            <option value="5">5s</option>
+            <option value="10">10s</option>
+            <option value="15">15s</option>
+          </select>
+          <button id="webm-export-btn" class="btn">Export WebM</button>
+        </div>
+
+        <!-- Recording indicator (Requirement 16.6) -->
+        <div id="recording-indicator">
+          <span class="rec-dot">●</span>
+          Recording: <span class="rec-time">0s / 5s</span>
+        </div>
+      </section>
+
+    </div><!-- /#reel-column -->
+
+  </div><!-- /#app -->
+
+  <script type="module" src="./app.js"></script>
+</body>
+</html>
