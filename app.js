@@ -1,22 +1,12 @@
 /**
  * PHANTOM-SYNTH — App Orchestration
- * Top-level ES6 module that wires AudioEngine and CanvasStage together.
- *
- * Requirements: 18.1, 18.2, 18.3, 18.4
+ * Wires AudioEngine, CanvasStage, and persistent TrackLibrary together.
  */
 
 import { AudioEngine } from './audio-engine.js';
 import { CanvasStage } from './canvas-stage.js';
+import { TrackLibrary } from './track-library.js';
 
-// ---------------------------------------------------------------------------
-// Toast notification
-// ---------------------------------------------------------------------------
-
-/**
- * Displays a non-blocking toast notification for 4 seconds.
- * Requirement 18.4 — surfaces AudioEngine / Exporter failures as a toast.
- * @param {string} message
- */
 function showToast(message) {
   const container = document.getElementById('toast-container') || (() => {
     const c = document.createElement('div');
@@ -31,22 +21,94 @@ function showToast(message) {
   setTimeout(() => toast.remove(), 4000);
 }
 
-// ---------------------------------------------------------------------------
-// Bootstrap on DOMContentLoaded
-// ---------------------------------------------------------------------------
-
 document.addEventListener('DOMContentLoaded', () => {
-  // Requirement 18.1 — instantiate both subsystems
   const engine = new AudioEngine();
   const stage  = new CanvasStage();
+  const library = new TrackLibrary();
 
-  // -------------------------------------------------------------------------
-  // Audio initialisation gate — resume AudioContext on first user gesture
-  // (Requirement 3.1 — browsers block AudioContext until a user gesture)
-  // -------------------------------------------------------------------------
-
+  let activeTrackId = null;
   let audioInitialised = false;
   let initPromise = null;
+
+  const setActiveTrackLabel = (text) => {
+    const el = document.getElementById('active-track-label');
+    if (el) el.textContent = text;
+  };
+
+  const renderLibrary = async () => {
+    const listEl = document.getElementById('tracks-list');
+    if (!listEl) return;
+
+    let tracks = [];
+    try {
+      tracks = await library.listTracks();
+    } catch (_) {
+      listEl.innerHTML = '<li class="library-empty">Library unavailable in this browser</li>';
+      return;
+    }
+
+    listEl.innerHTML = '';
+
+    if (!tracks.length) {
+      const empty = document.createElement('li');
+      empty.className = 'library-empty';
+      empty.textContent = 'No saved tracks yet. Choose an MP3 or WAV file to save it here.';
+      listEl.appendChild(empty);
+      return;
+    }
+
+    for (const track of tracks) {
+      const item = document.createElement('li');
+      item.className = 'track-item' + (track.id === activeTrackId ? ' active' : '');
+
+      const title = document.createElement('span');
+      title.className = 'track-title';
+      title.textContent = track.name;
+      title.title = track.name;
+
+      const actions = document.createElement('div');
+      actions.className = 'track-actions';
+
+      const playBtn = document.createElement('button');
+      playBtn.type = 'button';
+      playBtn.className = 'btn track-btn';
+      playBtn.textContent = 'Play';
+      playBtn.addEventListener('click', async () => {
+        await ensureAudioReady();
+        const fullTrack = await library.getTrack(track.id);
+        if (!fullTrack || !fullTrack.buffer) {
+          showToast('Saved track data could not be loaded.');
+          return;
+        }
+        await engine.loadAudioArrayBuffer(fullTrack.buffer);
+        activeTrackId = track.id;
+        setActiveTrackLabel(`Loaded: ${fullTrack.name}`);
+        document.getElementById('file-playback-controls')?.classList.remove('hidden');
+        engine.playFile();
+        await renderLibrary();
+      });
+
+      const delBtn = document.createElement('button');
+      delBtn.type = 'button';
+      delBtn.className = 'btn track-btn danger';
+      delBtn.textContent = 'Delete';
+      delBtn.addEventListener('click', async () => {
+        if (track.id === activeTrackId) {
+          engine.stopFile();
+          activeTrackId = null;
+          setActiveTrackLabel('No track loaded');
+        }
+        await library.removeTrack(track.id);
+        await renderLibrary();
+      });
+
+      actions.appendChild(playBtn);
+      actions.appendChild(delBtn);
+      item.appendChild(title);
+      item.appendChild(actions);
+      listEl.appendChild(item);
+    }
+  };
 
   const ensureAudioReady = async () => {
     if (audioInitialised) return;
@@ -57,12 +119,8 @@ document.addEventListener('DOMContentLoaded', () => {
 
         await engine.init();
 
-        // Requirement 18.2 — register CanvasStage as the transient subscriber
         stage.init(engine.getAnalyserNode(), (cb) => engine.onTransient(cb));
-
-        // Requirement 18.3 — wire transient poll through the frame callback
         stage.setFrameCallback(() => engine._detectTransients());
-
         stage.startRenderLoop();
 
         audioInitialised = true;
@@ -75,19 +133,11 @@ document.addEventListener('DOMContentLoaded', () => {
   document.addEventListener('click',   ensureAudioReady);
   document.addEventListener('keydown', ensureAudioReady);
 
-  // -------------------------------------------------------------------------
-  // Sequencer step highlight callback (Requirement 4.3)
-  // -------------------------------------------------------------------------
-
   engine.onStepChange((stepIndex) => {
     document.querySelectorAll('.step-btn').forEach((btn, i) => {
       btn.classList.toggle('playing', i === stepIndex);
     });
   });
-
-  // -------------------------------------------------------------------------
-  // Sequencer step buttons (Requirements 4.1, 4.5)
-  // -------------------------------------------------------------------------
 
   document.querySelectorAll('.step-btn').forEach((btn, i) => {
     btn.addEventListener('click', async () => {
@@ -96,10 +146,6 @@ document.addEventListener('DOMContentLoaded', () => {
       btn.classList.toggle('active');
     });
   });
-
-  // -------------------------------------------------------------------------
-  // Play / Stop toggle (Requirement 4.5)
-  // -------------------------------------------------------------------------
 
   const playStopBtn = document.getElementById('play-stop-btn');
   playStopBtn?.addEventListener('click', async () => {
@@ -113,10 +159,6 @@ document.addEventListener('DOMContentLoaded', () => {
     }
   });
 
-  // -------------------------------------------------------------------------
-  // BPM slider (Requirements 5.1, 5.2, 5.3)
-  // -------------------------------------------------------------------------
-
   const bpmSlider  = document.getElementById('bpm-slider');
   const bpmDisplay = document.getElementById('bpm-display');
   bpmSlider?.addEventListener('input', () => {
@@ -124,18 +166,9 @@ document.addEventListener('DOMContentLoaded', () => {
     if (bpmDisplay) bpmDisplay.textContent = bpmSlider.value;
   });
 
-  // -------------------------------------------------------------------------
-  // Scale selector (Requirements 6.1, 6.2, 6.3)
-  // Requirement 18.3 — routed through app.js; CanvasStage holds no reference
-  // -------------------------------------------------------------------------
-
   document.getElementById('scale-selector')?.addEventListener('change', (e) => {
     engine.setScale(e.target.value);
   });
-
-  // -------------------------------------------------------------------------
-  // Drone / pad buttons (Requirements 7.1, 7.2)
-  // -------------------------------------------------------------------------
 
   ['drone-btn-0', 'drone-btn-1'].forEach((id, i) => {
     const btn = document.getElementById(id);
@@ -159,10 +192,6 @@ document.addEventListener('DOMContentLoaded', () => {
     btn.addEventListener('mouseleave', releaseDrone);
   });
 
-  // -------------------------------------------------------------------------
-  // File loader (Requirements 8.1–8.5)
-  // -------------------------------------------------------------------------
-
   engine.setFileErrorCallback((msg) => {
     const errEl = document.getElementById('file-error');
     if (errEl) {
@@ -172,12 +201,27 @@ document.addEventListener('DOMContentLoaded', () => {
   });
 
   document.getElementById('file-input')?.addEventListener('change', async (e) => {
-    const file = e.target.files[0];
+    const file = e.target.files?.[0];
     if (!file) return;
     await ensureAudioReady();
     document.getElementById('file-error')?.classList.remove('visible');
-    await engine.loadAudioFile(file);
+
+    const loaded = await engine.loadAudioFile(file);
+    if (!loaded) return;
+
     document.getElementById('file-playback-controls')?.classList.remove('hidden');
+    setActiveTrackLabel(`Loaded: ${loaded.name}`);
+
+    try {
+      const saved = await library.addTrack(loaded);
+      activeTrackId = saved.id;
+      await renderLibrary();
+      showToast(`Saved "${loaded.name}" to Tracks Library`);
+    } catch (_) {
+      showToast(`Loaded "${loaded.name}" (session only)`);
+    }
+
+    e.target.value = '';
   });
 
   document.getElementById('file-play-btn')?.addEventListener('click',  async () => {
@@ -187,27 +231,15 @@ document.addEventListener('DOMContentLoaded', () => {
   document.getElementById('file-pause-btn')?.addEventListener('click', () => engine.pauseFile());
   document.getElementById('file-stop-btn')?.addEventListener('click',  () => engine.stopFile());
 
-  // -------------------------------------------------------------------------
-  // Lyric textarea (Requirements 13.1, 13.2)
-  // -------------------------------------------------------------------------
-
   document.getElementById('lyric-input')?.addEventListener('input', (e) => {
     stage.setLyricText(e.target.value);
   });
-
-  // -------------------------------------------------------------------------
-  // Typography preset radio buttons (Requirements 13.3, 13.4)
-  // -------------------------------------------------------------------------
 
   document.querySelectorAll('input[name="preset"]').forEach((radio) => {
     radio.addEventListener('change', () => {
       if (radio.checked) stage.setTypographyPreset(radio.value);
     });
   });
-
-  // -------------------------------------------------------------------------
-  // Export buttons (Requirements 15.1, 15.2, 16.1–16.6)
-  // -------------------------------------------------------------------------
 
   document.getElementById('png-export-btn')?.addEventListener('click', () => {
     stage.exportPNG();
@@ -219,22 +251,15 @@ document.addEventListener('DOMContentLoaded', () => {
     stage.startWebMExport(duration);
   });
 
-  // -------------------------------------------------------------------------
-  // Export error event from CanvasStage (Requirement 16.5)
-  // -------------------------------------------------------------------------
-
   window.addEventListener('exporterror', (e) => {
     showToast(e.detail?.message || 'Export error');
   });
-
-  // -------------------------------------------------------------------------
-  // Unhandled promise rejections (Requirement 18.4)
-  // Shows a non-blocking toast for failures from AudioEngine or Exporter.
-  // -------------------------------------------------------------------------
 
   window.addEventListener('unhandledrejection', (e) => {
     const msg = e.reason?.message || String(e.reason) || 'An unexpected error occurred';
     showToast(msg);
     e.preventDefault();
   });
+
+  renderLibrary();
 });
