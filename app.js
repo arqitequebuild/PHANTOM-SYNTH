@@ -9,7 +9,7 @@ import { AudioEngine } from './audio-engine.js';
 import { CanvasStage } from './canvas-stage.js';
 
 // ---------------------------------------------------------------------------
-// Toast notification — placeholder replaced by Task 15.2
+// Toast notification
 // ---------------------------------------------------------------------------
 
 /**
@@ -46,35 +46,34 @@ document.addEventListener('DOMContentLoaded', () => {
   // -------------------------------------------------------------------------
 
   let audioInitialised = false;
+  let initPromise = null;
 
-  const resumeAudio = async () => {
+  const ensureAudioReady = async () => {
     if (audioInitialised) return;
-    audioInitialised = true;
+    if (!initPromise) {
+      initPromise = (async () => {
+        document.removeEventListener('click',   ensureAudioReady);
+        document.removeEventListener('keydown', ensureAudioReady);
 
-    // Remove listeners immediately to prevent re-entry
-    document.removeEventListener('click',   resumeAudio);
-    document.removeEventListener('keydown', resumeAudio);
+        await engine.init();
 
-    // Create / resume AudioContext
-    await engine.init();
+        // Requirement 18.2 — register CanvasStage as the transient subscriber
+        stage.init(engine.getAnalyserNode(), (cb) => engine.onTransient(cb));
 
-    // Requirement 18.2 — register CanvasStage as the transient subscriber.
-    // stage.init() receives engine.onTransient so it can self-register its
-    // own callback without CanvasStage holding a direct reference to engine.
-    stage.init(engine.getAnalyserNode(), (cb) => engine.onTransient(cb));
+        // Requirement 18.3 — wire transient poll through the frame callback
+        stage.setFrameCallback(() => engine._detectTransients());
 
-    // Requirement 18.3 — wire _detectTransients through the frame callback
-    // so CanvasStage drives the poll without coupling to AudioEngine directly.
-    stage.setFrameCallback(() => engine._detectTransients());
+        stage.startRenderLoop();
 
-    stage.startRenderLoop();
-
-    // Hide the "click to enable audio" overlay if present
-    document.getElementById('audio-overlay')?.classList.add('hidden');
+        audioInitialised = true;
+        document.getElementById('audio-overlay')?.classList.add('hidden');
+      })();
+    }
+    await initPromise;
   };
 
-  document.addEventListener('click',   resumeAudio);
-  document.addEventListener('keydown', resumeAudio);
+  document.addEventListener('click',   ensureAudioReady);
+  document.addEventListener('keydown', ensureAudioReady);
 
   // -------------------------------------------------------------------------
   // Sequencer step highlight callback (Requirement 4.3)
@@ -91,7 +90,8 @@ document.addEventListener('DOMContentLoaded', () => {
   // -------------------------------------------------------------------------
 
   document.querySelectorAll('.step-btn').forEach((btn, i) => {
-    btn.addEventListener('click', () => {
+    btn.addEventListener('click', async () => {
+      await ensureAudioReady();
       engine.toggleStep(i);
       btn.classList.toggle('active');
     });
@@ -102,7 +102,8 @@ document.addEventListener('DOMContentLoaded', () => {
   // -------------------------------------------------------------------------
 
   const playStopBtn = document.getElementById('play-stop-btn');
-  playStopBtn?.addEventListener('click', () => {
+  playStopBtn?.addEventListener('click', async () => {
+    await ensureAudioReady();
     if (engine._running) {
       engine.stopSequencer();
       playStopBtn.textContent = 'Play';
@@ -139,11 +140,23 @@ document.addEventListener('DOMContentLoaded', () => {
   ['drone-btn-0', 'drone-btn-1'].forEach((id, i) => {
     const btn = document.getElementById(id);
     if (!btn) return;
-    btn.addEventListener('mousedown',  () => engine.triggerDroneStart(i));
-    btn.addEventListener('touchstart', () => engine.triggerDroneStart(i), { passive: true });
-    btn.addEventListener('mouseup',    () => engine.triggerDroneStop(i));
-    btn.addEventListener('touchend',   () => engine.triggerDroneStop(i), { passive: true });
-    btn.addEventListener('mouseleave', () => engine.triggerDroneStop(i));
+    btn.addEventListener('mousedown',  async () => {
+      await ensureAudioReady();
+      btn.classList.add('held');
+      engine.triggerDroneStart(i);
+    });
+    btn.addEventListener('touchstart', async () => {
+      await ensureAudioReady();
+      btn.classList.add('held');
+      engine.triggerDroneStart(i);
+    }, { passive: true });
+    const releaseDrone = () => {
+      btn.classList.remove('held');
+      engine.triggerDroneStop(i);
+    };
+    btn.addEventListener('mouseup',    releaseDrone);
+    btn.addEventListener('touchend',   releaseDrone, { passive: true });
+    btn.addEventListener('mouseleave', releaseDrone);
   });
 
   // -------------------------------------------------------------------------
@@ -161,12 +174,16 @@ document.addEventListener('DOMContentLoaded', () => {
   document.getElementById('file-input')?.addEventListener('change', async (e) => {
     const file = e.target.files[0];
     if (!file) return;
+    await ensureAudioReady();
     document.getElementById('file-error')?.classList.remove('visible');
     await engine.loadAudioFile(file);
     document.getElementById('file-playback-controls')?.classList.remove('hidden');
   });
 
-  document.getElementById('file-play-btn')?.addEventListener('click',  () => engine.playFile());
+  document.getElementById('file-play-btn')?.addEventListener('click',  async () => {
+    await ensureAudioReady();
+    engine.playFile();
+  });
   document.getElementById('file-pause-btn')?.addEventListener('click', () => engine.pauseFile());
   document.getElementById('file-stop-btn')?.addEventListener('click',  () => engine.stopFile());
 
@@ -218,7 +235,6 @@ document.addEventListener('DOMContentLoaded', () => {
   window.addEventListener('unhandledrejection', (e) => {
     const msg = e.reason?.message || String(e.reason) || 'An unexpected error occurred';
     showToast(msg);
-    // Prevent the browser from logging the rejection to the console a second time
     e.preventDefault();
   });
 });
