@@ -1,6 +1,6 @@
 /**
  * PHANTOM-SYNTH — Audio Engine
- * Dark-Trap & Sub-Bass Web Audio Engine
+ * Dark-Trap & Sub-Bass Web Audio Engine (Clean File Bus + Tamed Synth Chain)
  */
 
 // Scale frequency tables (root E2 = 82.41 Hz)
@@ -36,7 +36,11 @@ export class AudioEngine {
     /** @type {((message: string) => void)|null} */
     this._fileErrorCallback = null;
 
-    // Signal chain nodes
+    // Clean playback bus for loaded audio files (bypasses 800 Hz filter & heavy waveshaper)
+    /** @type {GainNode|null} */
+    this._cleanFileGain = null;
+
+    // Signal chain nodes (sequencer & drone synth bus)
     /** @type {GainNode|null} */
     this._voiceMixGain = null;
 
@@ -127,13 +131,11 @@ export class AudioEngine {
    * @returns {Promise<void>}
    */
   async init() {
-    // Guard: check for Web Audio API support
     if (typeof AudioContext === 'undefined') {
       this._showErrorBanner('Web Audio API is not supported in this browser.');
       return;
     }
 
-    // Guard: prevent double-init
     if (this._initialized) {
       return;
     }
@@ -152,25 +154,34 @@ export class AudioEngine {
   // ---------------------------------------------------------------------------
 
   /**
-   * Builds the full synthesis signal chain:
-   *   voiceMixGain → lowpassFilter → waveshaper → delay (wet/dry) → analyser → destination
+   * Builds the synth chain and a clean file playback bus feeding the shared
+   * AnalyserNode and destination.
    */
   _buildSignalChain() {
     const ctx = this._ctx;
 
-    // Voice mix GainNode — all oscillators and buffer sources connect here
-    this._voiceMixGain = ctx.createGain();
-    this._voiceMixGain.gain.value = 1.0;
+    // AnalyserNode — fftSize 2048 (shared by visualizer, transient detector, and output)
+    this._analyser = ctx.createAnalyser();
+    this._analyser.fftSize = 2048;
 
-    // BiquadFilterNode — lowpass at 800 Hz
+    // Clean bus for loaded audio files — unfiltered & un-distorted passthrough
+    this._cleanFileGain = ctx.createGain();
+    this._cleanFileGain.gain.value = 0.85;
+    this._cleanFileGain.connect(this._analyser);
+
+    // Voice mix GainNode — sequencer and drone oscillators connect here
+    this._voiceMixGain = ctx.createGain();
+    this._voiceMixGain.gain.value = 0.85;
+
+    // BiquadFilterNode — lowpass at 2400 Hz for synth voices
     this._lowpassFilter = ctx.createBiquadFilter();
     this._lowpassFilter.type = 'lowpass';
-    this._lowpassFilter.frequency.value = 800;
+    this._lowpassFilter.frequency.value = 2400;
 
-    // WaveShaperNode — tanh distortion curve (256 samples)
+    // WaveShaperNode — gentle warmth curve instead of harsh clipping
     this._waveshaper = ctx.createWaveShaper();
-    this._waveshaper.curve = this._makeTanhCurve(256);
-    this._waveshaper.oversample = '4x';
+    this._waveshaper.curve = this._makeTanhCurve(256, 3);
+    this._waveshaper.oversample = '2x';
 
     // DelayNode — 0.25 s
     this._delayNode = ctx.createDelay(1.0);
@@ -178,24 +189,18 @@ export class AudioEngine {
 
     // Wet/dry GainNodes routing into AnalyserNode
     this._delayWetGain = ctx.createGain();
-    this._delayWetGain.gain.value = 0.3;
+    this._delayWetGain.gain.value = 0.2;
 
     this._delayDryGain = ctx.createGain();
-    this._delayDryGain.gain.value = 0.7;
+    this._delayDryGain.gain.value = 0.8;
 
-    // AnalyserNode — fftSize 2048
-    this._analyser = ctx.createAnalyser();
-    this._analyser.fftSize = 2048;
-
-    // Wire: voiceMixGain → lowpassFilter → waveshaper
+    // Wire synth chain: voiceMixGain → lowpassFilter → waveshaper → dry/wet → analyser
     this._voiceMixGain.connect(this._lowpassFilter);
     this._lowpassFilter.connect(this._waveshaper);
 
-    // Wire: waveshaper → dry path → analyser
     this._waveshaper.connect(this._delayDryGain);
     this._delayDryGain.connect(this._analyser);
 
-    // Wire: waveshaper → delayNode → wet path → analyser
     this._waveshaper.connect(this._delayNode);
     this._delayNode.connect(this._delayWetGain);
     this._delayWetGain.connect(this._analyser);
@@ -205,16 +210,17 @@ export class AudioEngine {
   }
 
   /**
-   * Generates a tanh-shaped distortion curve.
+   * Generates a soft tanh saturation curve.
    * @param {number} samples - Number of curve samples (must be even)
+   * @param {number} [drive=3] - Saturation amount; lower values stay clean
    * @returns {Float32Array}
    */
-  _makeTanhCurve(samples) {
+  _makeTanhCurve(samples, drive = 3) {
     const curve = new Float32Array(samples);
-    const k = 400; // distortion amount; higher = more saturation
+    const norm = Math.tanh(drive);
     for (let i = 0; i < samples; i++) {
       const x = (i * 2) / samples - 1; // map [0, samples) → [-1, 1)
-      curve[i] = Math.tanh(k * x);
+      curve[i] = Math.tanh(drive * x) / norm;
     }
     return curve;
   }
@@ -251,30 +257,25 @@ export class AudioEngine {
 
   /**
    * Starts a sustained drone voice with an ADSR attack envelope.
-   * Attack is 40 ms (≤ 50 ms per Requirement 7.2).
-   * The voice is routed through the shared voiceMixGain → lowpass → distortion chain (Requirement 7.3).
+   * Attack is 40 ms (≤ 50 ms).
    * @param {number} voiceIndex - 0 or 1
    */
   triggerDroneStart(voiceIndex) {
     if (!this._initialized) return;
     if (voiceIndex !== 0 && voiceIndex !== 1) return;
-    // Ignore if voice is already active
     if (this._droneVoices[voiceIndex] !== null) return;
 
     const ctx = this._ctx;
     const freq = AudioEngine.DRONE_FREQUENCIES[voiceIndex];
 
-    // Sine oscillator for a pad-like tone
     const oscillator = ctx.createOscillator();
     oscillator.type = 'sine';
     oscillator.frequency.setValueAtTime(freq, ctx.currentTime);
 
-    // GainNode for ADSR control — attack: 0 → 0.3 over 40 ms
     const gainNode = ctx.createGain();
     gainNode.gain.setValueAtTime(0, ctx.currentTime);
-    gainNode.gain.linearRampToValueAtTime(0.3, ctx.currentTime + 0.04);
+    gainNode.gain.linearRampToValueAtTime(0.25, ctx.currentTime + 0.04);
 
-    // Wire: oscillator → gainNode → shared voice mixer (before lowpass filter)
     oscillator.connect(gainNode);
     gainNode.connect(this._voiceMixGain);
 
@@ -284,7 +285,7 @@ export class AudioEngine {
   }
 
   /**
-   * Stops a drone voice with a 600 ms release envelope (≤ 800 ms per Requirement 7.2).
+   * Stops a drone voice with a 600 ms release envelope.
    * @param {number} voiceIndex - 0 or 1
    */
   triggerDroneStop(voiceIndex) {
@@ -295,15 +296,12 @@ export class AudioEngine {
     const { oscillator, gainNode } = voice;
     const ctx = this._ctx;
 
-    // Cancel any pending ramps, then ramp down to 0 over 600 ms
     gainNode.gain.cancelScheduledValues(ctx.currentTime);
     gainNode.gain.setValueAtTime(gainNode.gain.value, ctx.currentTime);
     gainNode.gain.linearRampToValueAtTime(0, ctx.currentTime + 0.6);
 
-    // Schedule oscillator stop slightly after the release tail ends
     oscillator.stop(ctx.currentTime + 0.65);
 
-    // Clear the voice slot immediately so a new trigger can start
     this._droneVoices[voiceIndex] = null;
   }
 
@@ -313,7 +311,6 @@ export class AudioEngine {
 
   /**
    * Sets the playback tempo, clamped to [70, 150].
-   * Also updates the derived step interval (60 / BPM / 2).
    * @param {number} bpm
    */
   setBPM(bpm) {
@@ -364,8 +361,7 @@ export class AudioEngine {
   }
 
   /**
-   * Stops the sequencer, clears the scheduler timer, and resets the current
-   * step. Notifies step callbacks with -1 so the UI can clear the highlight.
+   * Stops the sequencer, clears the scheduler timer, and resets the current step.
    */
   stopSequencer() {
     this._running = false;
@@ -385,22 +381,18 @@ export class AudioEngine {
 
   /**
    * Look-ahead scheduling loop. Runs every 25 ms via setTimeout.
-   * Schedules all steps whose start time falls within the next 100 ms window
-   * and re-queues itself while the sequencer is running.
    */
   _scheduleAhead() {
     const lookAhead = 0.1; // seconds
     while (this._nextStepTime < this._ctx.currentTime + lookAhead) {
       this._scheduleStep(this._currentStep, this._nextStepTime);
 
-      // Notify UI callbacks for step highlighting
       const stepForUI = this._currentStep;
       for (const cb of this._stepCallbacks) {
         cb(stepForUI);
       }
 
       this._currentStep = (this._currentStep + 1) % 8;
-      // Use _stepInterval at this moment so BPM changes apply immediately
       this._nextStepTime += this._stepInterval;
     }
 
@@ -411,7 +403,6 @@ export class AudioEngine {
 
   /**
    * Schedules a single oscillator note for a given step at the given time.
-   * Does nothing if the step is inactive.
    * @param {number} stepIndex - 0–7
    * @param {number} time - AudioContext start time in seconds
    */
@@ -420,18 +411,15 @@ export class AudioEngine {
 
     const ctx = this._ctx;
 
-    // Envelope GainNode
     const gainNode = ctx.createGain();
     gainNode.gain.setValueAtTime(0, time);
-    gainNode.gain.linearRampToValueAtTime(0.4, time + 0.01);            // 10 ms attack
-    gainNode.gain.exponentialRampToValueAtTime(0.001, time + this._stepInterval * 0.8); // release
+    gainNode.gain.linearRampToValueAtTime(0.35, time + 0.01);
+    gainNode.gain.exponentialRampToValueAtTime(0.001, time + this._stepInterval * 0.8);
 
-    // Sawtooth oscillator
     const oscillator = ctx.createOscillator();
     oscillator.type = 'sawtooth';
     oscillator.frequency.setValueAtTime(this._scaleFrequencies[stepIndex], time);
 
-    // Wire: oscillator → gainNode → voiceMixGain
     oscillator.connect(gainNode);
     gainNode.connect(this._voiceMixGain);
 
@@ -452,15 +440,11 @@ export class AudioEngine {
   }
 
   /**
-   * Validates, reads, and decodes a local audio file.
-   * Accepts only audio/mpeg and audio/wav. On MIME failure calls the
-   * registered file error callback. On decodeAudioData failure throws so
-   * app.js's unhandledrejection handler can show a toast.
+   * Validates, reads, and decodes a local audio file (audio/mpeg and audio/wav).
    * @param {File} file
    * @returns {Promise<void>}
    */
   async loadAudioFile(file) {
-    // Requirement 8.1 — MIME validation
     const accepted = ['audio/mpeg', 'audio/wav'];
     if (!accepted.includes(file.type)) {
       if (this._fileErrorCallback) {
@@ -469,15 +453,12 @@ export class AudioEngine {
       return;
     }
 
-    // Stop any currently playing file first
     this.stopFile();
 
-    // Read the file as an ArrayBuffer
     let arrayBuffer;
     if (typeof file.arrayBuffer === 'function') {
       arrayBuffer = await file.arrayBuffer();
     } else {
-      // Fallback: FileReader for environments where File.arrayBuffer is absent
       arrayBuffer = await new Promise((resolve, reject) => {
         const reader = new FileReader();
         reader.onload = (e) => resolve(e.target.result);
@@ -486,11 +467,9 @@ export class AudioEngine {
       });
     }
 
-    // Requirement 8.2 — decode via decodeAudioData; let failures propagate
     try {
       this._fileBuffer = await this._ctx.decodeAudioData(arrayBuffer);
     } catch (err) {
-      // Re-throw so the window unhandledrejection handler fires a toast
       throw new Error(`Could not decode audio file: ${err.message}`);
     }
 
@@ -498,9 +477,8 @@ export class AudioEngine {
   }
 
   /**
-   * Begins playback of the loaded audio file from the current pause offset.
-   * Routes through the shared voiceMixGain so the same AnalyserNode sees it.
-   * Requirements: 8.2, 8.3, 8.5
+   * Begins playback of the loaded audio file through the clean bus so the
+   * AnalyserNode and speakers receive clean audio without synth filtering/drive.
    */
   playFile() {
     if (!this._fileBuffer || this._filePlaying) return;
@@ -508,8 +486,8 @@ export class AudioEngine {
     const source = this._ctx.createBufferSource();
     source.buffer = this._fileBuffer;
 
-    // Route through the same signal chain as the sequencer
-    source.connect(this._voiceMixGain);
+    // Route through clean bus → analyser → destination
+    source.connect(this._cleanFileGain);
 
     source.start(0, this._filePauseOffset);
     this._fileStartTime = this._ctx.currentTime - this._filePauseOffset;
@@ -517,7 +495,6 @@ export class AudioEngine {
     this._fileSource = source;
 
     source.onended = () => {
-      // Only reset if this source is still the active one (not replaced by stop/pause)
       if (this._fileSource === source) {
         this._filePlaying = false;
         this._filePauseOffset = 0;
@@ -528,13 +505,11 @@ export class AudioEngine {
 
   /**
    * Pauses playback of the loaded file, storing the current position.
-   * Requirement: 8.3
    */
   pauseFile() {
     if (!this._filePlaying) return;
 
     this._filePauseOffset = this._ctx.currentTime - this._fileStartTime;
-    // Clamp to valid range in case of timing edge cases
     if (this._filePauseOffset < 0) this._filePauseOffset = 0;
     if (this._fileBuffer && this._filePauseOffset > this._fileBuffer.duration) {
       this._filePauseOffset = 0;
@@ -543,7 +518,7 @@ export class AudioEngine {
     try {
       this._fileSource.stop();
     } catch (_) {
-      // Source may already be stopped; ignore
+      // Ignore already stopped source
     }
     this._fileSource = null;
     this._filePlaying = false;
@@ -551,14 +526,13 @@ export class AudioEngine {
 
   /**
    * Stops playback of the loaded file and resets the playback position.
-   * Requirement: 8.3
    */
   stopFile() {
     if (this._fileSource) {
       try {
         this._fileSource.stop();
       } catch (_) {
-        // Source may already be stopped; ignore
+        // Ignore already stopped source
       }
       this._fileSource = null;
     }
@@ -571,29 +545,20 @@ export class AudioEngine {
   // ---------------------------------------------------------------------------
 
   /**
-   * Samples the low-frequency energy bins (20–200 Hz) from the AnalyserNode,
-   * maintains a 30-frame rolling average in a circular Float32Array, and emits
-   * a transient event to all registered callbacks when the current frame energy
-   * exceeds rollingAverage × threshold (default 1.4×).
-   *
-   * Called each animation frame by CanvasStage's render loop.
-   * Double-fire within the same frame is prevented by comparing against
-   * this._lastTransientFrame.
+   * Samples low-frequency energy (20–200 Hz) from AnalyserNode and emits
+   * transient events when current energy exceeds rollingAverage × threshold.
    */
   _detectTransients() {
     if (!this._analyser) return;
 
-    // Requirement 11.1 — sample frequency data from the AnalyserNode
     const freqData = new Uint8Array(this._analyser.frequencyBinCount);
     this._analyser.getByteFrequencyData(freqData);
 
-    // Derive the bin range that covers 20–200 Hz
     const nyquist = this._ctx.sampleRate / 2;
     const binCount = this._analyser.frequencyBinCount;
     const lowBin  = Math.floor(20  / nyquist * binCount);
     const highBin = Math.ceil(200 / nyquist * binCount);
 
-    // Compute the average energy across the bass bin range
     let sum = 0;
     const count = highBin - lowBin;
     for (let i = lowBin; i < highBin; i++) {
@@ -601,22 +566,17 @@ export class AudioEngine {
     }
     const currentEnergy = count > 0 ? sum / count : 0;
 
-    // Requirement 11.3 — write into the 30-frame circular buffer
     this._transientWindow[this._transientWindowHead] = currentEnergy;
     this._transientWindowHead = (this._transientWindowHead + 1) % 30;
 
-    // Compute rolling average over all 30 buffer slots
     let windowSum = 0;
     for (let i = 0; i < 30; i++) {
       windowSum += this._transientWindow[i];
     }
     const rollingAverage = windowSum / 30;
 
-    // Advance the frame counter
     this._frameCount++;
 
-    // Requirement 11.2 — emit transient when energy exceeds threshold × average;
-    // prevent double-fire within the same frame
     if (
       currentEnergy > rollingAverage * this._transientThreshold &&
       this._frameCount !== this._lastTransientFrame
