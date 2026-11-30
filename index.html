@@ -3,15 +3,21 @@
 <head>
   <meta charset="UTF-8" />
   <meta name="viewport" content="width=device-width, initial-scale=1.0" />
-  <title>PHANTOM-SYNTH | Kiroween 2026</title>
+  <title>PHANTOM-SYNTH — 9:16 Audio &amp; Reel Engine</title>
+  <link rel="preconnect" href="https://fonts.googleapis.com" />
+  <link rel="preconnect" href="https://fonts.gstatic.com" crossorigin />
+  <link
+    href="https://fonts.googleapis.com/css2?family=Orbitron:wght@500;700;800&family=Roboto:wght@400;500;700&display=swap"
+    rel="stylesheet"
+  />
   <link rel="stylesheet" href="./styles.css" />
 </head>
-<body>
+<body class="phantom-theme">
 
   <!-- "Click to enable audio" overlay — hidden after first user gesture (Requirement 3.2) -->
   <div id="audio-overlay">
     <div class="gold-pulse"></div>
-    <p>Click anywhere to enable audio</p>
+    <p>Click anywhere to enable audio engine</p>
   </div>
 
   <!-- Toast container — appended here so app.js finds it via getElementById (Requirement 18.4) -->
@@ -22,9 +28,12 @@
     <!-- ================================================================
          Header
          ================================================================ -->
-    <header id="app-header">
-      <h1>PHANTOM-SYNTH</h1>
-      <span>Kiroween 2026</span>
+    <header id="app-header" class="brand-header">
+      <div class="brand-lockup">
+        <span class="brand-mark" aria-hidden="true">◆</span>
+        <h1>PHANTOM-SYNTH</h1>
+      </div>
+      <span class="brand-tag">AUDIO &amp; 9:16 VISUAL ENGINE</span>
     </header>
 
     <!-- ================================================================
@@ -153,7 +162,7 @@
           id="lyric-input"
           maxlength="500"
           rows="6"
-          placeholder="Enter your cryptic manifesto..."
+          placeholder="Write your line, hook, or manifesto..."
           aria-label="Lyric or manifesto text"
         ></textarea>
 
